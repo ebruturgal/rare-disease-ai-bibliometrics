@@ -1,0 +1,687 @@
+############################################################
+# AI in rare diseases bibliometric analysis
+# Reproducible R script for GitHub
+#
+# Purpose:
+#   Read raw Web of Science and Scopus exports, clean and deduplicate records,
+#   generate the tables, figures, and network matrices used for the manuscript.
+#
+# This script does NOT generate manuscript prose.
+#
+# Recommended repository structure:
+#   data/raw/wosai.txt
+#   data/raw/wosai.bib              optional fallback
+#   data/raw/scopus.bib
+#   data/raw/scopus.txt             optional fallback
+#
+# Command-line use:
+#   Rscript AI_rare_diseases_bibliometrics_reproducible_analysis.R data/raw outputs
+#
+# Local use:
+#   Set RAW_DIR and OUT_DIR below, then run source("...R")
+############################################################
+
+options(stringsAsFactors = FALSE)
+
+# Set FALSE on servers where package installation is managed separately.
+AUTO_INSTALL <- TRUE
+
+args <- commandArgs(trailingOnly = TRUE)
+RAW_DIR <- if (length(args) >= 1) args[[1]] else file.path("data", "raw")
+OUT_DIR <- if (length(args) >= 2) args[[2]] else file.path("outputs", paste0("run_", format(Sys.Date(), "%Y%m%d")))
+
+SEARCH_DATE <- as.Date("2026-07-19")
+INCOMPLETE_YEAR <- 2026L
+
+DIRS <- list(
+  tables = file.path(OUT_DIR, "tables"),
+  figures = file.path(OUT_DIR, "figures"),
+  networks = file.path(OUT_DIR, "networks_for_vosviewer"),
+  objects = file.path(OUT_DIR, "r_objects"),
+  logs = file.path(OUT_DIR, "logs")
+)
+invisible(lapply(c(OUT_DIR, unlist(DIRS)), dir.create, recursive = TRUE, showWarnings = FALSE))
+
+LOG_FILE <- file.path(DIRS$logs, "run_log.txt")
+writeLines(sprintf("Run started: %s", Sys.time()), LOG_FILE)
+
+log_msg <- function(...) {
+  msg <- paste0(...)
+  message(msg)
+  cat(sprintf("[%s] %s\n", Sys.time(), msg), file = LOG_FILE, append = TRUE)
+}
+
+safe <- function(label, expr) {
+  log_msg("START: ", label)
+  out <- tryCatch(
+    withCallingHandlers(
+      force(expr),
+      warning = function(w) {
+        log_msg("WARNING in ", label, ": ", conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    ),
+    error = function(e) {
+      log_msg("ERROR in ", label, ": ", conditionMessage(e))
+      NULL
+    }
+  )
+  log_msg("DONE: ", label)
+  out
+}
+
+required_packages <- c(
+  "bibliometrix", "dplyr", "tidyr", "tibble", "stringr", "readr",
+  "ggplot2", "MASS", "openxlsx", "igraph", "scales"
+)
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages) > 0) {
+  if (isTRUE(AUTO_INSTALL)) {
+    options(repos = c(CRAN = "https://cloud.r-project.org"))
+    install.packages(missing_packages, dependencies = TRUE)
+  } else {
+    stop(
+      "Missing packages: ", paste(missing_packages, collapse = ", "),
+      "\nInstall them first with:\ninstall.packages(c(",
+      paste(sprintf('\"%s\"', missing_packages), collapse = ", "), "))"
+    )
+  }
+}
+
+suppressPackageStartupMessages({
+  library(bibliometrix)
+  library(dplyr)
+  library(tidyr)
+  library(tibble)
+  library(stringr)
+  library(readr)
+  library(ggplot2)
+  library(MASS)
+  library(openxlsx)
+  library(igraph)
+})
+
+theme_set(theme_minimal(base_size = 12))
+
+path_wos_txt <- file.path(RAW_DIR, "wosai.txt")
+path_wos_bib <- file.path(RAW_DIR, "wosai.bib")
+path_scopus_bib <- file.path(RAW_DIR, "scopus.bib")
+path_scopus_txt <- file.path(RAW_DIR, "scopus.txt")
+
+write_csv_safe <- function(x, filename) {
+  if (is.null(x)) return(invisible(NULL))
+  if (is.matrix(x)) x <- as.data.frame(x)
+  if (!is.data.frame(x)) x <- as.data.frame(x)
+  path <- file.path(DIRS$tables, filename)
+  readr::write_csv(x, path, na = "")
+  invisible(path)
+}
+
+save_plot_safe <- function(plot_obj, filename, width = 9, height = 6, dpi = 300) {
+  if (is.null(plot_obj)) return(invisible(NULL))
+  path <- file.path(DIRS$figures, filename)
+  ggplot2::ggsave(path, plot_obj, width = width, height = height, dpi = dpi)
+  invisible(path)
+}
+
+save_base_png <- function(filename, expr, width = 2400, height = 1800, res = 300) {
+  path <- file.path(DIRS$figures, filename)
+  grDevices::png(path, width = width, height = height, res = res)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  force(expr)
+  invisible(path)
+}
+
+normalize_doi <- function(x) {
+  x <- as.character(x)
+  x[is.na(x)] <- ""
+  x <- stringr::str_to_lower(x)
+  x <- stringr::str_squish(x)
+  x <- stringr::str_replace_all(x, "^https?://(dx\\.)?doi\\.org/", "")
+  x <- stringr::str_replace_all(x, "^doi:\\s*", "")
+  x <- stringr::str_replace_all(x, "\\s+", "")
+  x <- stringr::str_replace_all(x, "[[:punct:]]+$", "")
+  dplyr::na_if(x, "")
+}
+
+normalize_title <- function(x) {
+  x <- as.character(x)
+  x[is.na(x)] <- ""
+  x <- stringr::str_to_lower(x)
+  x <- stringr::str_replace_all(x, "[^a-z0-9 ]", " ")
+  x <- stringr::str_squish(x)
+  dplyr::na_if(x, "")
+}
+
+clean_label <- function(x) {
+  x <- stringr::str_squish(as.character(x))
+  bad <- c("", "NA", "N/A", "UNKNOWN", "ANONYMOUS", "NULL", "NOT AVAILABLE", "NOT REPORTED", "NA N")
+  x[stringr::str_to_upper(x) %in% bad] <- NA_character_
+  x
+}
+
+sentence_case_label <- function(x) {
+  x <- stringr::str_to_lower(as.character(x))
+  x <- stringr::str_squish(x)
+  stringr::str_to_title(x)
+}
+
+country_pretty <- function(x) {
+  x <- clean_label(x)
+  x <- stringr::str_to_upper(x)
+  dplyr::case_when(
+    x %in% c("USA", "UNITED STATES", "UNITED STATES OF AMERICA") ~ "United States",
+    x %in% c("UK", "UNITED KINGDOM", "ENGLAND", "SCOTLAND", "WALES", "NORTHERN IRELAND") ~ "United Kingdom",
+    TRUE ~ stringr::str_to_title(stringr::str_to_lower(x))
+  )
+}
+
+split_terms <- function(x, sep = ";") {
+  x <- as.character(x)
+  x <- x[!is.na(x) & nzchar(x)]
+  if (length(x) == 0) return(character(0))
+  terms <- unlist(strsplit(paste(x, collapse = sep), sep, fixed = TRUE), use.names = FALSE)
+  terms <- stringr::str_squish(terms)
+  terms[nzchar(terms)]
+}
+
+clean_term <- function(x) {
+  x <- stringr::str_to_lower(as.character(x))
+  x <- stringr::str_replace_all(x, "-", " ")
+  x <- stringr::str_replace_all(x, "[[:punct:]]+", " ")
+  stringr::str_squish(x)
+}
+
+harmonize_keyword <- function(x) {
+  x <- clean_term(x)
+  dplyr::case_when(
+    x %in% c("ai", "a i") ~ "artificial intelligence",
+    x %in% c("rare disease", "rare diseases", "rare disorder", "rare disorders", "orphan disease", "orphan diseases") ~ "rare diseases",
+    x %in% c("machinelearning", "machine learning") ~ "machine learning",
+    x %in% c("deeplearning", "deep learning") ~ "deep learning",
+    x %in% c("llm", "llms", "large language model", "large language models") ~ "large language models",
+    x %in% c("computer aided diagnosis", "computer assisted diagnosis", "computer aided diagnoses", "computer aided", "computer assisted") ~ "computer assisted diagnosis",
+    TRUE ~ x
+  )
+}
+
+standardize_keyword_field <- function(x, sep = ";") {
+  vapply(x, function(one) {
+    terms <- split_terms(one, sep = sep)
+    terms <- harmonize_keyword(terms)
+    terms <- terms[!is.na(terms) & nzchar(terms)]
+    paste(sort(unique(terms)), collapse = sep)
+  }, character(1))
+}
+
+read_biblio <- function(path, dbsource, format) {
+  safe(paste("Read", basename(path), dbsource, format), {
+    bibliometrix::convert2df(file = path, dbsource = dbsource, format = format)
+  })
+}
+
+read_raw_exports <- function() {
+  if (file.exists(path_wos_txt)) {
+    wos <- read_biblio(path_wos_txt, dbsource = "wos", format = "plaintext")
+  } else if (file.exists(path_wos_bib)) {
+    wos <- read_biblio(path_wos_bib, dbsource = "wos", format = "bibtex")
+  } else {
+    stop("No Web of Science export found in RAW_DIR.")
+  }
+
+  if (file.exists(path_scopus_bib)) {
+    scopus <- read_biblio(path_scopus_bib, dbsource = "scopus", format = "bibtex")
+  } else if (file.exists(path_scopus_txt)) {
+    scopus <- read_biblio(path_scopus_txt, dbsource = "scopus", format = "plaintext")
+  } else {
+    stop("No Scopus export found in RAW_DIR.")
+  }
+
+  wos$DB_Original <- "Web of Science"
+  scopus$DB_Original <- "Scopus"
+  list(wos = wos, scopus = scopus)
+}
+
+deduplicate_records <- function(M) {
+  if (!"DI" %in% names(M)) M$DI <- NA_character_
+  if (!"TI" %in% names(M)) M$TI <- NA_character_
+  M <- M %>%
+    dplyr::mutate(
+      DI_norm = normalize_doi(.data$DI),
+      TI_norm = normalize_title(.data$TI),
+      has_doi = !is.na(.data$DI_norm)
+    )
+
+  doi_records <- M %>%
+    dplyr::filter(.data$has_doi) %>%
+    dplyr::arrange(.data$DI_norm, .data$DB_Original) %>%
+    dplyr::distinct(.data$DI_norm, .keep_all = TRUE)
+
+  no_doi_records <- M %>%
+    dplyr::filter(!.data$has_doi) %>%
+    dplyr::filter(!is.na(.data$TI_norm)) %>%
+    dplyr::arrange(.data$TI_norm, .data$DB_Original) %>%
+    dplyr::distinct(.data$TI_norm, .keep_all = TRUE)
+
+  dplyr::bind_rows(doi_records, no_doi_records) %>%
+    dplyr::arrange(.data$TI_norm, .data$DI_norm) %>%
+    dplyr::distinct(.data$TI_norm, .keep_all = TRUE)
+}
+
+rare_terms <- c("rare disease", "rare diseases", "rare disorder", "rare disorders", "orphan disease", "orphan diseases", "rare cancer", "rare cancers")
+ai_terms <- c("artificial intelligence", "machine learning", "deep learning", "large language model", "llm", "chatgpt", "neural network", "natural language processing", "computer aided", "computer assisted", "clinical decision support", "knowledge graph", "data mining")
+
+add_screening_flags <- function(M) {
+  text <- paste(
+    dplyr::coalesce(M$TI, ""),
+    dplyr::coalesce(M$AB, ""),
+    dplyr::coalesce(M$DE, ""),
+    dplyr::coalesce(M$ID, "")
+  )
+  text <- clean_term(text)
+  M$screen_rare_context <- stringr::str_detect(text, paste(rare_terms, collapse = "|"))
+  M$screen_ai_context <- stringr::str_detect(text, paste(ai_terms, collapse = "|"))
+  M$screen_likely_in_scope <- M$screen_rare_context & M$screen_ai_context
+  M
+}
+
+raw <- read_raw_exports()
+wos_raw <- raw$wos
+scopus_raw <- raw$scopus
+
+M_imported <- dplyr::bind_rows(wos_raw, scopus_raw)
+if ("DE" %in% names(M_imported)) M_imported$DE <- standardize_keyword_field(M_imported$DE)
+if ("ID" %in% names(M_imported)) M_imported$ID <- standardize_keyword_field(M_imported$ID)
+if ("PY" %in% names(M_imported)) M_imported$PY <- suppressWarnings(as.integer(M_imported$PY))
+
+M <- deduplicate_records(M_imported)
+M <- add_screening_flags(M)
+
+saveRDS(M, file.path(DIRS$objects, "combined_clean_deduplicated_records.rds"))
+write_csv_safe(wos_raw, "wos_clean_records.csv")
+write_csv_safe(scopus_raw, "scopus_clean_records.csv")
+write_csv_safe(M, "combined_clean_deduplicated_records.csv")
+
+write_csv_safe(
+  tibble::tibble(
+    source = c("Web of Science", "Scopus", "Combined before deduplication", "Final after DOI/title deduplication"),
+    records = c(nrow(wos_raw), nrow(scopus_raw), nrow(M_imported), nrow(M))
+  ),
+  "data_cleaning_import_dedup_summary.csv"
+)
+
+write_csv_safe(
+  M %>%
+    dplyr::summarise(
+      final_records = dplyr::n(),
+      records_with_doi = sum(!is.na(.data$DI_norm)),
+      likely_in_scope_by_text_flag = sum(.data$screen_likely_in_scope, na.rm = TRUE),
+      rare_context_flag = sum(.data$screen_rare_context, na.rm = TRUE),
+      ai_context_flag = sum(.data$screen_ai_context, na.rm = TRUE),
+      records_requiring_manual_screening = sum(!.data$screen_likely_in_scope, na.rm = TRUE)
+    ),
+  "screening_precision_check_summary.csv"
+)
+
+write_csv_safe(
+  M %>%
+    dplyr::filter(!.data$screen_likely_in_scope) %>%
+    dplyr::select(dplyr::any_of(c("AU", "PY", "TI", "SO", "DT", "DI", "DE", "ID", "DB_Original"))),
+  "screening_records_requiring_manual_review.csv"
+)
+
+write_csv_safe(
+  tibble::tibble(
+    database = c("Web of Science Core Collection", "Scopus"),
+    field = c("Topic", "Title, abstract, keywords"),
+    search_string = c(
+      'TS=(("rare disease*" OR "rare disorder*" OR "orphan disease*" OR "orphan disorder*" OR "rare cancer*" OR "rare condition*") AND ("artificial intelligence" OR "machine learning" OR "deep learning" OR "large language model*" OR LLM* OR ChatGPT OR "neural network*" OR "natural language processing" OR "computer aided diagnosis" OR "computer-assisted diagnosis" OR "clinical decision support" OR "knowledge graph*" OR "data mining"))',
+      'TITLE-ABS-KEY(("rare disease*" OR "rare disorder*" OR "orphan disease*" OR "orphan disorder*" OR "rare cancer*" OR "rare condition*") AND ("artificial intelligence" OR "machine learning" OR "deep learning" OR "large language model*" OR LLM* OR ChatGPT OR "neural network*" OR "natural language processing" OR "computer aided diagnosis" OR "computer-assisted diagnosis" OR "clinical decision support" OR "knowledge graph*" OR "data mining"))'
+    ),
+    search_date = as.character(SEARCH_DATE),
+    indexes_or_source = c("SCI-EXPANDED; SSCI; ESCI; CPCI; BKCI-S", "Scopus bibliographic database"),
+    language_filter = "No language filter",
+    document_type_filter = "No document-type filter",
+    year_filter = "No year filter",
+    initial_records_reported = c(390L, 754L)
+  ),
+  "supplementary_table_s1_search_strategy.csv"
+)
+
+write_csv_safe(
+  tibble::tibble(
+    original_term_variants = c(
+      "rare disease; rare diseases; rare disorder; orphan disease",
+      "AI; artificial intelligence",
+      "machine-learning; machine learning",
+      "deep-learning; deep learning",
+      "LLM; LLMs; large language model; large language models",
+      "computer-aided diagnosis; computer assisted diagnosis"
+    ),
+    standardized_term = c(
+      "rare diseases",
+      "artificial intelligence",
+      "machine learning",
+      "deep learning",
+      "large language models",
+      "computer assisted diagnosis"
+    )
+  ),
+  "keyword_thesaurus.csv"
+)
+
+results <- safe("bibliometrix biblioAnalysis", bibliometrix::biblioAnalysis(M, sep = ";"))
+if (!is.null(results)) {
+  summary_results <- summary(object = results, k = 30, pause = FALSE)
+  for (nm in names(summary_results)) {
+    if (is.data.frame(summary_results[[nm]]) || is.matrix(summary_results[[nm]])) {
+      write_csv_safe(as.data.frame(summary_results[[nm]]), paste0("summary_", nm, ".csv"))
+    }
+  }
+}
+
+write_csv_safe(
+  M %>%
+    dplyr::count(.data$DT, name = "records", sort = TRUE) %>%
+    dplyr::mutate(percent = round(100 * .data$records / sum(.data$records), 2)),
+  "document_type_distribution_complete.csv"
+)
+
+annual <- M %>%
+  dplyr::filter(!is.na(.data$PY)) %>%
+  dplyr::count(.data$PY, name = "articles") %>%
+  dplyr::arrange(.data$PY)
+
+all_years <- tibble::tibble(PY = seq(min(annual$PY), max(annual$PY))) %>%
+  dplyr::left_join(annual, by = "PY") %>%
+  dplyr::mutate(
+    articles = tidyr::replace_na(.data$articles, 0L),
+    cumulative_articles = cumsum(.data$articles)
+  )
+write_csv_safe(all_years, "annual_publication_production_growth.csv")
+
+write_csv_safe(
+  tibble::tibble(
+    stage = c("Start-up period", "Steady development period", "Accelerated growth period", "Recent update period"),
+    first_year = c(1995L, 2012L, 2019L, 2024L),
+    last_year = c(2011L, 2018L, 2023L, 2026L)
+  ) %>%
+    dplyr::rowwise() %>%
+    dplyr::mutate(
+      records = sum(all_years$articles[all_years$PY >= .data$first_year & all_years$PY <= .data$last_year]),
+      mean_per_calendar_year = round(.data$records / (.data$last_year - .data$first_year + 1), 2)
+    ) %>%
+    dplyr::ungroup(),
+  "annual_publication_stage_periods.csv"
+)
+
+p_annual <- ggplot2::ggplot(all_years, ggplot2::aes(x = .data$PY, y = .data$articles)) +
+  ggplot2::geom_col(fill = "#3f86a6") +
+  ggplot2::geom_line(
+    ggplot2::aes(y = .data$cumulative_articles / max(.data$cumulative_articles) * max(.data$articles)),
+    color = "#bd3f4f",
+    linewidth = 1
+  ) +
+  ggplot2::scale_x_continuous(breaks = scales::pretty_breaks()) +
+  ggplot2::labs(
+    title = "Annual publication production and cumulative growth",
+    x = "Year",
+    y = "Annual publications"
+  )
+save_plot_safe(p_annual, "figure_annual_publication_growth.png", width = 10, height = 6)
+
+model_data <- all_years %>%
+  dplyr::filter(.data$PY < INCOMPLETE_YEAR) %>%
+  dplyr::mutate(year_c = .data$PY - mean(.data$PY))
+
+rmse <- function(actual, predicted) sqrt(mean((actual - predicted)^2, na.rm = TRUE))
+lm_quad <- stats::lm(articles ~ year_c + I(year_c^2), data = model_data)
+poisson_glm <- stats::glm(articles ~ year_c, family = stats::poisson(link = "log"), data = model_data)
+nb_glm <- MASS::glm.nb(articles ~ year_c, data = model_data)
+model_comparison <- tibble::tibble(
+  model = c("centered_quadratic_lm", "poisson_glm", "negative_binomial_glm"),
+  RMSE = round(c(
+    rmse(model_data$articles, stats::predict(lm_quad)),
+    rmse(model_data$articles, stats::predict(poisson_glm, type = "response")),
+    rmse(model_data$articles, stats::predict(nb_glm, type = "response"))
+  ), 3),
+  AIC = round(c(stats::AIC(lm_quad), stats::AIC(poisson_glm), stats::AIC(nb_glm)), 3),
+  BIC = round(c(stats::BIC(lm_quad), stats::BIC(poisson_glm), stats::BIC(nb_glm)), 3),
+  overdispersion_ratio = c(NA_real_, round(poisson_glm$deviance / poisson_glm$df.residual, 3), NA_real_)
+)
+write_csv_safe(model_comparison, "temporal_model_comparison_with_overdispersion.csv")
+
+model_pred <- model_data %>%
+  dplyr::mutate(
+    quadratic = as.numeric(stats::predict(lm_quad)),
+    poisson = as.numeric(stats::predict(poisson_glm, type = "response")),
+    negative_binomial = as.numeric(stats::predict(nb_glm, type = "response"))
+  )
+p_models <- ggplot2::ggplot(model_pred, ggplot2::aes(x = .data$PY)) +
+  ggplot2::geom_line(ggplot2::aes(y = .data$articles), color = "#222222") +
+  ggplot2::geom_point(ggplot2::aes(y = .data$articles), color = "#222222") +
+  ggplot2::geom_line(ggplot2::aes(y = .data$quadratic), color = "#3f86a6", linewidth = 1) +
+  ggplot2::geom_line(ggplot2::aes(y = .data$poisson), color = "#bd3f4f", linetype = "dashed", linewidth = 1) +
+  ggplot2::geom_line(ggplot2::aes(y = .data$negative_binomial), color = "#4f8f5b", linetype = "dotdash", linewidth = 1) +
+  ggplot2::labs(
+    title = "Annual publication trend models",
+    subtitle = "Blue: centered quadratic; dashed red: Poisson GLM; dot-dash green: negative binomial GLM",
+    x = "Year",
+    y = "Articles"
+  )
+save_plot_safe(p_models, "figure_annual_forecast_models.png", width = 10, height = 6)
+
+top_bar <- function(data, x, y, title, filename, n = 25, width = 10, height = 7) {
+  df <- data %>% dplyr::slice_head(n = n)
+  p <- ggplot2::ggplot(df, ggplot2::aes(x = stats::reorder(.data[[x]], .data[[y]]), y = .data[[y]])) +
+    ggplot2::geom_col(fill = "#2f777a") +
+    ggplot2::coord_flip() +
+    ggplot2::labs(title = title, x = NULL, y = "Records")
+  save_plot_safe(p, filename, width = width, height = height)
+}
+
+source_productivity <- M %>%
+  dplyr::mutate(source = sentence_case_label(.data$SO)) %>%
+  dplyr::filter(!is.na(.data$source), .data$source != "") %>%
+  dplyr::count(.data$source, name = "records", sort = TRUE)
+write_csv_safe(source_productivity, "source_productivity.csv")
+top_bar(source_productivity, "source", "records", "Most productive sources", "figure_top_sources.png", n = 20)
+
+authors <- M %>%
+  dplyr::select(AU) %>%
+  tidyr::separate_rows(.data$AU, sep = ";") %>%
+  dplyr::mutate(author = clean_label(.data$AU)) %>%
+  dplyr::filter(!is.na(.data$author)) %>%
+  dplyr::count(.data$author, name = "records", sort = TRUE)
+write_csv_safe(authors, "author_productivity.csv")
+top_bar(authors, "author", "records", "Most productive authors", "figure_top_authors.png", n = 25)
+
+hindex_out <- safe("Author h/g/m indices", {
+  top_authors <- authors$author[seq_len(min(50, nrow(authors)))]
+  bibliometrix::Hindex(M, field = "author", elements = top_authors, sep = ";")
+})
+if (!is.null(hindex_out) && !is.null(hindex_out$H)) {
+  write_csv_safe(as.data.frame(hindex_out$H), "author_indices_H.csv")
+}
+
+M_inst <- safe("Institution metaTagExtraction", bibliometrix::metaTagExtraction(M, Field = "AU_UN", sep = ";"))
+if (!is.null(M_inst) && "AU_UN" %in% names(M_inst)) {
+  institution_productivity <- M_inst %>%
+    dplyr::select(AU_UN) %>%
+    tidyr::separate_rows(.data$AU_UN, sep = ";") %>%
+    dplyr::mutate(institution = clean_label(.data$AU_UN)) %>%
+    dplyr::filter(!is.na(.data$institution)) %>%
+    dplyr::count(.data$institution, name = "records", sort = TRUE)
+  write_csv_safe(institution_productivity, "institution_productivity_no_NA.csv")
+  top_bar(institution_productivity, "institution", "records", "Most productive institutions", "figure_top_institutions.png", n = 25, width = 11, height = 7)
+}
+
+country_productivity <- M %>%
+  dplyr::select(AU_CO) %>%
+  tidyr::separate_rows(.data$AU_CO, sep = ";") %>%
+  dplyr::mutate(country = country_pretty(.data$AU_CO)) %>%
+  dplyr::filter(!is.na(.data$country)) %>%
+  dplyr::count(.data$country, name = "records", sort = TRUE)
+write_csv_safe(country_productivity, "country_productivity.csv")
+top_bar(country_productivity, "country", "records", "Most productive countries", "figure_top_countries.png", n = 25)
+
+scp_mcp <- safe("SCP/MCP country collaboration", bibliometrix::countryCollaboration(M, sep = ";"))
+if (!is.null(scp_mcp)) write_csv_safe(as.data.frame(scp_mcp), "scp_mcp_country_collaboration.csv")
+
+global_cit <- safe("Global citations", bibliometrix::citations(M, field = "article", sep = ";"))
+if (!is.null(global_cit) && is.list(global_cit) && !is.null(global_cit$Cited)) {
+  write_csv_safe(as.data.frame(global_cit$Cited), "most_global_cited_documents.csv")
+}
+
+local_cit <- safe("Local citations", bibliometrix::localCitations(M, sep = ";"))
+if (!is.null(local_cit) && is.list(local_cit)) {
+  if (!is.null(local_cit$Papers)) write_csv_safe(as.data.frame(local_cit$Papers), "local_citations_Papers.csv")
+  if (!is.null(local_cit$Authors)) write_csv_safe(as.data.frame(local_cit$Authors), "local_citations_Authors.csv")
+  if (!is.null(local_cit$M)) write_csv_safe(as.data.frame(local_cit$M), "local_citations_M.csv")
+}
+
+keyword_frequency <- function(field) {
+  if (!field %in% names(M)) return(tibble::tibble(term = character(), records = integer()))
+  M %>%
+    dplyr::select(term = dplyr::all_of(field)) %>%
+    tidyr::separate_rows(.data$term, sep = ";") %>%
+    dplyr::mutate(term = harmonize_keyword(.data$term)) %>%
+    dplyr::filter(!is.na(.data$term), .data$term != "") %>%
+    dplyr::count(.data$term, name = "records", sort = TRUE)
+}
+author_keywords <- keyword_frequency("DE")
+keywords_plus <- keyword_frequency("ID")
+write_csv_safe(author_keywords, "author_keyword_frequency.csv")
+write_csv_safe(keywords_plus, "keywords_plus_frequency.csv")
+top_bar(author_keywords, "term", "records", "Most frequent author keywords", "figure_author_keyword_frequency.png", n = 30, width = 10, height = 8)
+top_bar(keywords_plus, "term", "records", "Most frequent Keywords Plus", "figure_keywords_plus_frequency.png", n = 30, width = 10, height = 8)
+
+save_network_matrix <- function(NetMatrix, filename) {
+  if (is.null(NetMatrix)) return(invisible(NULL))
+  utils::write.csv(as.matrix(NetMatrix), file.path(DIRS$networks, filename), na = "")
+}
+
+network_plot <- function(NetMatrix, filename, n = 50, labelsize = 0.8, width = 2600, height = 1800) {
+  if (is.null(NetMatrix)) return(invisible(NULL))
+  save_base_png(filename, {
+    bibliometrix::networkPlot(
+      NetMatrix,
+      normalize = "association",
+      weighted = TRUE,
+      n = n,
+      type = "fruchterman",
+      size = TRUE,
+      labelsize = labelsize
+    )
+  }, width = width, height = height)
+}
+
+Net_kw <- safe("Keyword co-occurrence network", bibliometrix::biblioNetwork(M, analysis = "co-occurrences", network = "keywords", sep = ";"))
+save_network_matrix(Net_kw, "keyword_cooccurrence_matrix.csv")
+network_plot(Net_kw, "figure_keyword_cooccurrence_network.png", n = 80, labelsize = 0.7)
+
+Net_country <- safe("Country collaboration network", bibliometrix::biblioNetwork(M, analysis = "collaboration", network = "countries", sep = ";"))
+save_network_matrix(Net_country, "country_collaboration_matrix.csv")
+network_plot(Net_country, "figure_country_collaboration_network.png", n = 60, labelsize = 0.8)
+
+Net_author <- safe("Author collaboration network", bibliometrix::biblioNetwork(M, analysis = "collaboration", network = "authors", sep = ";"))
+save_network_matrix(Net_author, "author_collaboration_matrix.csv")
+network_plot(Net_author, "figure_author_collaboration_network.png", n = 60, labelsize = 0.7)
+
+cr_available <- "CR" %in% names(M) && sum(!is.na(M$CR) & nzchar(M$CR)) > 10
+write_csv_safe(
+  tibble::tibble(
+    cited_reference_field = ifelse("CR" %in% names(M), "present", "absent"),
+    records_with_cited_references = ifelse("CR" %in% names(M), sum(!is.na(M$CR) & nzchar(M$CR)), 0L),
+    note = ifelse(cr_available, "Reference co-citation was attempted.", "Re-export WoS/Scopus with cited references before interpreting co-citation.")
+  ),
+  "cited_reference_availability_check.csv"
+)
+
+if (cr_available) {
+  Net_cocit <- safe("Reference co-citation network", bibliometrix::biblioNetwork(M, analysis = "co-citation", network = "references", sep = ";"))
+  save_network_matrix(Net_cocit, "reference_cocitation_matrix.csv")
+  network_plot(Net_cocit, "figure_reference_cocitation_network.png", n = 80, labelsize = 0.65, width = 3000, height = 2000)
+}
+
+Net_coupling <- safe("Bibliographic coupling by documents", bibliometrix::biblioNetwork(M, analysis = "coupling", network = "references", sep = ";"))
+save_network_matrix(Net_coupling, "bibliographic_coupling_references_matrix.csv")
+network_plot(Net_coupling, "figure_bibliographic_coupling.png", n = 60, labelsize = 0.65)
+
+safe("Thematic map", {
+  if (nrow(author_keywords) >= 10) {
+    save_base_png("figure_thematic_map.png", {
+      bibliometrix::thematicMap(M, field = "DE", n = 250, minfreq = 5, stemming = FALSE, size = 0.5, repel = TRUE)
+    }, width = 2600, height = 2000)
+  }
+})
+
+safe("Conceptual structure MCA", {
+  if (nrow(author_keywords) >= 10) {
+    save_base_png("figure_conceptual_structure_mca.png", {
+      bibliometrix::conceptualStructure(M, field = "DE", method = "MCA", minDegree = 5, clust = 5, stemming = FALSE, labelsize = 8, documents = 20)
+    }, width = 2600, height = 2000)
+  }
+})
+
+safe("Trend topics", {
+  if ("trendTopics" %in% getNamespaceExports("bibliometrix")) {
+    save_base_png("figure_trend_topics.png", {
+      bibliometrix::trendTopics(M, field = "DE", n = 20, minfreq = 5, sep = ";")
+    }, width = 2600, height = 1800)
+  } else {
+    log_msg("trendTopics() is not available in this bibliometrix version.")
+  }
+})
+
+safe("Thematic evolution", {
+  yrs <- sort(unique(M$PY[!is.na(M$PY)]))
+  if (length(yrs) >= 6 && nrow(author_keywords) >= 20) {
+    cuts <- c(min(yrs), 2018, 2023, max(yrs))
+    save_base_png("figure_thematic_evolution.png", {
+      bibliometrix::thematicEvolution(M, field = "DE", years = cuts, n = 250, minFreq = 3, size = 0.5)
+    }, width = 3000, height = 2000)
+  }
+})
+
+safe("Three-fields country-author-keyword", {
+  save_base_png("figure_three_fields_country_author_keyword.png", {
+    bibliometrix::threeFieldsPlot(M, fields = c("AU_CO", "AU", "DE"), n = c(15, 20, 20))
+  }, width = 3200, height = 2200)
+})
+
+safe("Three-fields source-author-keyword", {
+  save_base_png("figure_three_fields_source_author_keyword.png", {
+    bibliometrix::threeFieldsPlot(M, fields = c("SO", "AU", "DE"), n = c(15, 20, 20))
+  }, width = 3200, height = 2200)
+})
+
+# Threshold sensitivity table for keyword networks.
+threshold_sensitivity <- lapply(c(3, 5, 10), function(th) {
+  terms <- author_keywords %>% dplyr::filter(.data$records >= th)
+  tibble::tibble(
+    minimum_occurrence = th,
+    retained_terms = nrow(terms),
+    retained_occurrences = sum(terms$records)
+  )
+}) %>% dplyr::bind_rows()
+write_csv_safe(threshold_sensitivity, "keyword_threshold_sensitivity.csv")
+
+# Export one Excel workbook with all CSV tables.
+safe("Excel workbook", {
+  wb <- openxlsx::createWorkbook()
+  table_files <- list.files(DIRS$tables, pattern = "\\.csv$", full.names = TRUE)
+  for (f in table_files) {
+    nm <- tools::file_path_sans_ext(basename(f))
+    nm <- substr(gsub("[^A-Za-z0-9_]", "_", nm), 1, 31)
+    dat <- readr::read_csv(f, show_col_types = FALSE)
+    openxlsx::addWorksheet(wb, nm)
+    openxlsx::writeData(wb, nm, dat)
+  }
+  openxlsx::saveWorkbook(wb, file.path(OUT_DIR, "AI_bibliometrics_results_tables.xlsx"), overwrite = TRUE)
+})
+
+utils::capture.output(utils::sessionInfo(), file = file.path(OUT_DIR, "R_sessionInfo.txt"))
+log_msg("Analysis complete. Output directory: ", normalizePath(OUT_DIR, mustWork = FALSE))
